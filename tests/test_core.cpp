@@ -1,3 +1,4 @@
+#include "../installer/install_ops.hpp"
 #include "../src/pinned_store.hpp"
 #include "../src/sound_synth.hpp"
 #include "../src/wheel_math.hpp"
@@ -200,6 +201,37 @@ void test_pinned_store() {
     std::filesystem::remove(std::filesystem::path(test_path), ec);
 }
 
+void test_installer_ops() {
+    uint8_t valid_pe[64] = {};
+    valid_pe[0] = 'M';
+    valid_pe[1] = 'Z';
+    assert(ww::installer::is_valid_pe_payload(valid_pe, sizeof(valid_pe)));
+
+    assert(!ww::installer::is_valid_pe_payload(nullptr, 64));
+    assert(!ww::installer::is_valid_pe_payload(valid_pe, 63));
+    uint8_t bad_magic[64] = {'P', 'E'};
+    assert(!ww::installer::is_valid_pe_payload(bad_magic, sizeof(bad_magic)));
+
+    wchar_t temp_dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp_dir);
+    const std::wstring file_path = std::wstring(temp_dir) + L"alt_tab_wheel_test_payload.bin";
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(file_path), ec);
+
+    assert(ww::installer::write_bytes_atomic(file_path, valid_pe, sizeof(valid_pe)));
+    valid_pe[4] = 0x42;
+    assert(ww::installer::write_bytes_atomic(file_path, valid_pe, sizeof(valid_pe)));
+
+    FILE* f = _wfopen(file_path.c_str(), L"rb");
+    assert(f != nullptr);
+    uint8_t read_back[64] = {};
+    const size_t n = fread(read_back, 1, sizeof(read_back), f);
+    fclose(f);
+    assert(n == sizeof(read_back));
+    assert(read_back[0] == 'M' && read_back[1] == 'Z' && read_back[4] == 0x42);
+    std::filesystem::remove(std::filesystem::path(file_path), ec);
+}
+
 }  // namespace
 
 int main() {
@@ -207,6 +239,7 @@ int main() {
     test_window_grouping();
     test_sound_synth();
     test_pinned_store();
+    test_installer_ops();
     std::puts("ALL_CORE_TESTS_PASSED");
     return 0;
 }

@@ -1,0 +1,9 @@
+#pragma once
+
+#define IDR_APP_EXE 101
+
+#define IDC_CHK_STARTMENU 1001
+#define IDC_CHK_DESKTOP 1002
+#define IDC_CHK_LAUNCH 1003
+#define IDC_BTN_INSTALL 1004
+#define IDC_BTN_CANCEL 1005

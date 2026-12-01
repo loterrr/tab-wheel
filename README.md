@@ -14,12 +14,20 @@ Standalone native Windows C++20 desktop app that turns `Alt+Tab` into a GTA-styl
 - `1`–`8`: Jump directly to a slot on the current page
 - `Esc` / `Right Click`: Cancel without switching
 
-## Build & Run
+## Build & Install
 
-Requires MinGW-w64 (`g++` with C++20 and Windows 10 SDK headers).
+Requires MinGW-w64 (`g++` and `windres` with C++20 and Windows 10 SDK headers).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
+.\build\AltTabWheel-Setup.exe
+```
+
+`AltTabWheel-Setup.exe` installs per-user into `%LOCALAPPDATA%\Programs\AltTabWheel`, creates shortcuts, asks for explicit permission to add Alt Tab Wheel as a Windows startup app, and registers an uninstaller in Windows **Settings -> Apps -> Installed apps**.
+
+You can also run the standalone binary directly without installing:
+
+```powershell
 .\build\alt-tab-wheel.exe
 ```
 

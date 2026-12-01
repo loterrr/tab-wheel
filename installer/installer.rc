@@ -1,0 +1,4 @@
+#include "resource.h"
+
+1 24 "installer/installer.manifest"
+IDR_APP_EXE RCDATA "build/alt-tab-wheel.exe"

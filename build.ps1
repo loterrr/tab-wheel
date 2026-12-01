@@ -16,7 +16,7 @@ $CommonFlags = @(
     "-DNTDDI_VERSION=0x0A000005"
 )
 
-Write-Host "[1/3] Building and running core unit tests..."
+Write-Host "[1/5] Building and running core unit tests..."
 $TestExe = Join-Path $BuildDir "test_core.exe"
 & g++ @CommonFlags `
     (Join-Path $Root "tests\test_core.cpp") `
@@ -24,15 +24,16 @@ $TestExe = Join-Path $BuildDir "test_core.exe"
     (Join-Path $Root "src\sound_synth.cpp") `
     (Join-Path $Root "src\pinned_store.cpp") `
     (Join-Path $Root "src\window_enum.cpp") `
+    (Join-Path $Root "installer\install_ops.cpp") `
     -static -static-libgcc -static-libstdc++ `
-    -ldwmapi -lole32 -lshell32 -lpsapi -lversion -luuid -lgdi32 -luser32 `
+    -ldwmapi -lole32 -lshell32 -lpsapi -lversion -luuid -lgdi32 -luser32 -ladvapi32 `
     -o $TestExe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & $TestExe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[2/3] Building standalone alt-tab-wheel.exe..."
+Write-Host "[2/5] Building standalone alt-tab-wheel.exe..."
 $AppExe = Join-Path $BuildDir "alt-tab-wheel.exe"
 $Sources = @(
     (Join-Path $Root "src\guids.cpp"),
@@ -75,10 +76,51 @@ $LinkFlags = @(
 & g++ @CommonFlags @Sources @LinkFlags -o $AppExe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[3/3] Running smoke test..."
+Write-Host "[3/5] Running app smoke test..."
 $SmokeOut = & $AppExe --smoke-test 2>&1 | Out-String
 $SmokeCode = $LASTEXITCODE
 Write-Host $SmokeOut.Trim()
 if ($SmokeCode -ne 0) { exit $SmokeCode }
 
+Write-Host "[4/5] Building single-file AltTabWheel-Setup.exe..."
+$ResObj = Join-Path $BuildDir "installer_res.o"
+Push-Location $Root
+try {
+    & windres -i "installer/installer.rc" -o "build/installer_res.o" -O coff
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+
+$SetupExe = Join-Path $BuildDir "AltTabWheel-Setup.exe"
+$SetupLink = @(
+    "-mwindows",
+    "-municode",
+    "-static",
+    "-static-libgcc",
+    "-static-libstdc++",
+    "-lcomctl32",
+    "-lole32",
+    "-lshell32",
+    "-luuid",
+    "-ladvapi32",
+    "-luser32",
+    "-lgdi32"
+)
+
+& g++ @CommonFlags `
+    (Join-Path $Root "installer\install_ops.cpp") `
+    (Join-Path $Root "installer\installer_main.cpp") `
+    $ResObj `
+    @SetupLink `
+    -o $SetupExe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "[5/5] Running installer smoke test..."
+$SetupSmokeOut = & $SetupExe --smoke-test 2>&1 | Out-String
+$SetupSmokeCode = $LASTEXITCODE
+Write-Host $SetupSmokeOut.Trim()
+if ($SetupSmokeCode -ne 0) { exit $SetupSmokeCode }
+
 Write-Host "Build complete: $AppExe"
+Write-Host "Installer ready: $SetupExe"
