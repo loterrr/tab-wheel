@@ -2,6 +2,12 @@
 
 Standalone native Windows C++20 desktop app that turns `Alt+Tab` into a GTA-style 8-sector radial switcher with a grayed-out blurred screen backdrop, radial mouse flick selection, crisp synthesized click sounds, `APPS` / `PINNED` modes, and VSync-paced GPU rendering (60/120/144/240Hz).
 
+## Download
+
+- [Download AltTabWheel-Setup.exe](https://github.com/loterrr/tab-wheel/raw/main/release/AltTabWheel-Setup.exe) (Windows 10/11 64-bit, standalone installer)
+
+> **SmartScreen note:** The installer is unsigned, so Windows may show "Windows protected your PC" on first run — click **More info** -> **Run anyway**.
+
 ## Controls
 
 - `Alt+Tab` / `Alt+Shift+Tab`: Open the wheel and step forward/backward across grouped apps

@@ -2,3 +2,4 @@ build/
 *.exe
 *.o
 *.obj
+!release/AltTabWheel-Setup.exe
