@@ -48,5 +48,6 @@ bool activate_window(HWND hwnd);
 bool close_window_async(HWND hwnd);
 bool minimize_window_async(HWND hwnd);
 bool launch_exe(const std::wstring& exe_path);
+bool launch_aumid(const std::wstring& aumid);
 
 }  // namespace ww

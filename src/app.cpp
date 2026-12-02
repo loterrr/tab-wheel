@@ -1,10 +1,16 @@
 #include "app.hpp"
 
+#include <dbt.h>
 #include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <cwctype>
+
+#ifndef DBT_DEVNODES_CHANGED
+#define DBT_DEVNODES_CHANGED 0x0007
+#endif
 
 #ifndef WS_EX_NOREDIRECTIONBITMAP
 #define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
@@ -37,18 +43,6 @@ constexpr UINT ID_TRAY_QUIT = 2004;
 constexpr UINT ID_TRAY_RELATIVE_FLICK = 2005;
 
 App* g_app = nullptr;
-
-bool equals_ignore_case(const std::wstring& a, const std::wstring& b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::towlower(a[i]) != std::towlower(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
 
 bool point_in_rect(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -326,8 +320,18 @@ LRESULT CALLBACK App::low_level_kbd_proc(int code, WPARAM wparam, LPARAM lparam)
             const bool win_down = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
                                   ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
 
+            if (is_up && kbd->vkCode == VK_TAB && g_app->swallowed_tab_down_) {
+                g_app->swallowed_tab_down_ = false;
+                return 1;
+            }
+
             if (!g_app->is_open_) {
                 if (is_down && kbd->vkCode == VK_TAB && (kbd->flags & LLKHF_ALTDOWN) && !ctrl_down && !win_down) {
+                    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) && quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+                        return CallNextHookEx(nullptr, code, wparam, lparam);
+                    }
+                    g_app->swallowed_tab_down_ = true;
                     const int step = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ? -1 : 1;
                     PostMessageW(g_app->hwnd_, WM_APP_OPEN_OR_STEP, static_cast<WPARAM>(step), 0);
                     return 1;
@@ -336,6 +340,7 @@ LRESULT CALLBACK App::low_level_kbd_proc(int code, WPARAM wparam, LPARAM lparam)
                 if (is_down) {
                     switch (kbd->vkCode) {
                         case VK_TAB: {
+                            g_app->swallowed_tab_down_ = true;
                             const int step = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ? -1 : 1;
                             PostMessageW(g_app->hwnd_, WM_APP_OPEN_OR_STEP, static_cast<WPARAM>(step), 0);
                             return 1;
@@ -477,6 +482,11 @@ LRESULT App::handle_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 cancel_and_close();
             }
             return 0;
+        case WM_DEVICECHANGE:
+            if (wparam == DBT_DEVNODES_CHANGED) {
+                audio_reinit_needed_ = true;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         case WM_APP_TRAY:
             if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
                 show_tray_menu();
@@ -604,6 +614,15 @@ void App::open_wheel(int step_delta, bool preview) {
     if (dpi_ < 96.0f) {
         dpi_ = 96.0f;
     }
+    if (audio_reinit_needed_) {
+        const bool was_enabled = audio_.is_enabled();
+        audio_.init(hwnd_);
+        audio_.set_enabled(was_enabled);
+        audio_reinit_needed_ = false;
+    }
+    if (renderer_.is_device_lost()) {
+        renderer_.recover_device();
+    }
     renderer_.resize(w, h, dpi_);
 
     // Capture desktop before displaying the overlay window.
@@ -666,6 +685,7 @@ void App::open_wheel(int step_delta, bool preview) {
 void App::close_wheel(bool restore_cursor) {
     set_cursor_hidden(false);
     set_raw_mouse_capture(false);
+    swallowed_tab_down_ = false;
     is_open_ = false;
     is_preview_ = false;
     stick_active_ = false;
@@ -704,6 +724,9 @@ void App::equip_and_close() {
             return;
         }
     }
+    if (!chosen_grp.aumid.empty() && launch_aumid(chosen_grp.aumid)) {
+        return;
+    }
     if (!chosen_grp.exe_path.empty()) {
         launch_exe(chosen_grp.exe_path);
     }
@@ -727,12 +750,22 @@ void App::rebuild_pinned_view() {
         WheelGroup grp;
         grp.app_name = p.name;
         grp.exe_path = p.exe_path;
-        grp.icon_key = p.exe_path;
-        grp.group_key = p.exe_path;
+        grp.aumid = p.aumid;
+        grp.icon_key = !p.aumid.empty() ? (L"aumid:" + p.aumid) : p.exe_path;
+        grp.group_key = !p.aumid.empty() ? (L"aumid:" + p.aumid) : p.exe_path;
 
         for (const auto& running : apps_groups_) {
-            if (!running.exe_path.empty() && equals_ignore_case(running.exe_path, p.exe_path)) {
-                grp.aumid = running.aumid;
+            const bool aumid_match = !p.aumid.empty() && !running.aumid.empty() &&
+                                     _wcsicmp(running.aumid.c_str(), p.aumid.c_str()) == 0;
+            const bool exe_match = !p.exe_path.empty() && !running.exe_path.empty() &&
+                                   _wcsicmp(running.exe_path.c_str(), p.exe_path.c_str()) == 0;
+            if (aumid_match || exe_match) {
+                if (grp.aumid.empty()) {
+                    grp.aumid = running.aumid;
+                }
+                if (grp.exe_path.empty()) {
+                    grp.exe_path = running.exe_path;
+                }
                 if (!running.icon_key.empty()) {
                     grp.icon_key = running.icon_key;
                 }
@@ -809,11 +842,11 @@ void App::toggle_pin_selected() {
         return;
     }
     const WheelGroup& cur = list[static_cast<size_t>(global_selected_)];
-    if (cur.exe_path.empty()) {
+    if (cur.exe_path.empty() && cur.aumid.empty()) {
         return;
     }
 
-    toggle_pin(pinned_apps_, {cur.app_name, cur.exe_path});
+    toggle_pin(pinned_apps_, {cur.app_name, cur.exe_path, cur.aumid});
     save_pinned_apps(pinned_path_, pinned_apps_);
     rebuild_pinned_view();
 
@@ -1046,7 +1079,8 @@ void App::update_and_draw(float dt_sec) {
     bool sel_pinned = false;
     const auto& list = active_groups();
     if (global_selected_ >= 0 && global_selected_ < static_cast<int>(list.size())) {
-        sel_pinned = is_pinned(pinned_apps_, list[static_cast<size_t>(global_selected_)].exe_path);
+        const auto& sel = list[static_cast<size_t>(global_selected_)];
+        sel_pinned = is_pinned(pinned_apps_, sel.exe_path, sel.aumid);
     }
 
     RenderFrameState state;
@@ -1065,6 +1099,9 @@ void App::update_and_draw(float dt_sec) {
 
     last_hits_ = renderer_.render(state);
     renderer_.present();
+    if (renderer_.is_device_lost() && renderer_.recover_device()) {
+        renderer_.capture_monitor_backdrop(monitor_rect_);
+    }
 }
 
 bool App::is_autostart_enabled() const {

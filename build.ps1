@@ -60,10 +60,8 @@ $LinkFlags = @(
     "-ldcomp",
     "-ldwmapi",
     "-ldsound",
-    "-lwindowscodecs",
     "-lole32",
     "-lshell32",
-    "-lshlwapi",
     "-lpsapi",
     "-lversion",
     "-luuid",
@@ -122,5 +120,11 @@ $SetupSmokeCode = $LASTEXITCODE
 Write-Host $SetupSmokeOut.Trim()
 if ($SetupSmokeCode -ne 0) { exit $SetupSmokeCode }
 
+$ReleaseDir = Join-Path $Root "release"
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+$ReleaseSetup = Join-Path $ReleaseDir "AltTabWheel-Setup.exe"
+Copy-Item -Force $SetupExe $ReleaseSetup
+
 Write-Host "Build complete: $AppExe"
 Write-Host "Installer ready: $SetupExe"
+Write-Host "Release synced: $ReleaseSetup"

@@ -30,34 +30,6 @@ int vector_to_sector(float dx, float dy, float deadzone_dip) {
     return sector;
 }
 
-int resolve_hover_selection(
-    float dx,
-    float dy,
-    float deadzone_dip,
-    int page_item_count,
-    int current_local_index
-) {
-    if (page_item_count <= 0) {
-        return -1;
-    }
-
-    const int clamped_count = std::min(page_item_count, kSectorCount);
-    const int raw_sector = vector_to_sector(dx, dy, deadzone_dip);
-    if (raw_sector < 0) {
-        return (current_local_index >= 0 && current_local_index < clamped_count)
-            ? current_local_index
-            : -1;
-    }
-
-    if (raw_sector < clamped_count) {
-        return raw_sector;
-    }
-
-    return (current_local_index >= 0 && current_local_index < clamped_count)
-        ? current_local_index
-        : -1;
-}
-
 int resolve_hover_selection_hysteresis(
     float dx,
     float dy,

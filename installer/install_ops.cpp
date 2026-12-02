@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 
@@ -70,6 +71,17 @@ bool quit_window_class(const wchar_t* class_name, DWORD timeout_ms) {
     return FindWindowW(class_name, nullptr) == nullptr;
 }
 
+std::wstring normalize_dir_path(const std::wstring& dir) {
+    if (dir.empty()) {
+        return {};
+    }
+    std::wstring s = std::filesystem::path(dir).lexically_normal().wstring();
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) {
+        s.pop_back();
+    }
+    return s;
+}
+
 }  // namespace
 
 bool is_valid_pe_payload(const uint8_t* data, size_t size) {
@@ -117,6 +129,47 @@ std::wstring default_install_dir() {
         return L"AltTabWheel";
     }
     return base + L"\\Programs\\AltTabWheel";
+}
+
+std::wstring read_registered_install_dir() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallRegKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return {};
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    std::wstring out;
+    if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t)) {
+        std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type,
+                             reinterpret_cast<BYTE*>(buf.data()), &bytes) == ERROR_SUCCESS) {
+            out = buf.c_str();
+        }
+    }
+    RegCloseKey(key);
+    return out;
+}
+
+bool is_safe_uninstall_dir(const std::wstring& dir) {
+    const std::wstring norm = normalize_dir_path(dir);
+    if (norm.empty()) {
+        return false;
+    }
+    const std::filesystem::path p(norm);
+    if (p == p.root_path() || p.filename().empty()) {
+        return false;
+    }
+
+    const std::wstring def_norm = normalize_dir_path(default_install_dir());
+    if (!def_norm.empty() && _wcsicmp(norm.c_str(), def_norm.c_str()) == 0) {
+        return true;
+    }
+
+    const std::wstring reg_norm = normalize_dir_path(read_registered_install_dir());
+    return !reg_norm.empty() &&
+           _wcsicmp(p.filename().c_str(), L"AltTabWheel") == 0 &&
+           _wcsicmp(norm.c_str(), reg_norm.c_str()) == 0;
 }
 
 std::wstring start_menu_shortcut_path() {

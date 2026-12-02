@@ -15,6 +15,8 @@ bool is_valid_pe_payload(const uint8_t* data, size_t size);
 bool write_bytes_atomic(const std::wstring& target_path, const uint8_t* data, size_t size);
 
 std::wstring default_install_dir();
+std::wstring read_registered_install_dir();
+bool is_safe_uninstall_dir(const std::wstring& dir);
 std::wstring start_menu_shortcut_path();
 std::wstring desktop_shortcut_path();
 

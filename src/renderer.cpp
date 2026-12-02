@@ -114,6 +114,7 @@ bool Renderer::init(HWND hwnd, int width_px, int height_px, float dpi) {
     width_px_ = std::max(1, width_px);
     height_px_ = std::max(1, height_px);
     dpi_ = std::max(96.0f, dpi);
+    device_lost_ = false;
 
     if (!create_device_resources()) {
         shutdown();
@@ -133,6 +134,18 @@ bool Renderer::init(HWND hwnd, int width_px, int height_px, float dpi) {
     }
     create_text_formats();
     return true;
+}
+
+bool Renderer::recover_device() {
+    HWND hwnd = hwnd_;
+    const int w = width_px_;
+    const int h = height_px_;
+    const float dpi = dpi_;
+    device_lost_ = false;
+    if (hwnd == nullptr) {
+        return false;
+    }
+    return init(hwnd, w, h, dpi);
 }
 
 bool Renderer::create_device_resources() {
@@ -209,6 +222,13 @@ bool Renderer::create_device_resources() {
 
     d2d_context_->CreateEffect(CLSID_D2D1Saturation, saturation_effect_.put());
     d2d_context_->CreateEffect(CLSID_D2D1GaussianBlur, blur_effect_.put());
+    if (FAILED(hr = d2d_context_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), solid_brush_.put())) ||
+        !solid_brush_) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "CreateSolidColorBrush failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        last_error_ = buf;
+        return false;
+    }
     return true;
 }
 
@@ -320,7 +340,17 @@ bool Renderer::create_geometries() {
         const float end = center + sector_step * 0.5f;
         wedge_geometries_[static_cast<size_t>(i)] =
             build_annular_wedge(d2d_factory_.get(), kInnerRadiusDip, kOuterRadiusDip, start, end);
-        if (!wedge_geometries_[static_cast<size_t>(i)]) {
+        sector_rim_arcs_[static_cast<size_t>(i)] =
+            build_arc_stroke(d2d_factory_.get(), kOuterRadiusDip - 0.8f, start, end);
+        active_rim_arcs_[static_cast<size_t>(i)] = build_arc_stroke(
+            d2d_factory_.get(),
+            kOuterRadiusDip + 1.5f,
+            center - sector_step * 0.36f,
+            center + sector_step * 0.36f
+        );
+        if (!wedge_geometries_[static_cast<size_t>(i)] ||
+            !sector_rim_arcs_[static_cast<size_t>(i)] ||
+            !active_rim_arcs_[static_cast<size_t>(i)]) {
             last_error_ = "build_annular_wedge failed";
             return false;
         }
@@ -414,6 +444,13 @@ void Renderer::shutdown() {
     for (auto& g : wedge_geometries_) {
         g.reset();
     }
+    for (auto& g : sector_rim_arcs_) {
+        g.reset();
+    }
+    for (auto& g : active_rim_arcs_) {
+        g.reset();
+    }
+    solid_brush_.reset();
     saturation_effect_.reset();
     blur_effect_.reset();
     target_bitmap_.reset();
@@ -437,10 +474,15 @@ void Renderer::clear_backdrop() {
     backdrop_bitmap_.reset();
     backdrop_w_ = 0;
     backdrop_h_ = 0;
+    transient_icons_.clear();
+    if (icon_cache_.size() > 128) {
+        icon_cache_.clear();
+    }
 }
 
 void Renderer::clear_icon_cache() {
     icon_cache_.clear();
+    transient_icons_.clear();
 }
 
 void Renderer::capture_monitor_backdrop(RECT monitor_rect) {
@@ -549,12 +591,22 @@ void Renderer::capture_monitor_backdrop(RECT monitor_rect) {
     ReleaseDC(nullptr, screen_dc);
 }
 
+ID2D1SolidColorBrush* Renderer::solid(const D2D1_COLOR_F& color) {
+    if (solid_brush_) {
+        solid_brush_->SetColor(color);
+    }
+    return solid_brush_.get();
+}
+
 ID2D1Bitmap1* Renderer::get_or_load_icon(const WheelGroup& group) {
     if (group.icon_key.empty() || !d2d_context_) {
         return nullptr;
     }
-    auto it = icon_cache_.find(group.icon_key);
-    if (it != icon_cache_.end()) {
+
+    const bool is_transient = (group.icon_key.rfind(L"hwnd:", 0) == 0);
+    auto& cache = is_transient ? transient_icons_ : icon_cache_;
+    auto it = cache.find(group.icon_key);
+    if (it != cache.end()) {
         return it->second.get();
     }
 
@@ -565,44 +617,45 @@ ID2D1Bitmap1* Renderer::get_or_load_icon(const WheelGroup& group) {
     }
 
     const IconPixels px = extract_item_icon(target_hwnd, group.exe_path, group.aumid, 96);
+    if (px.width <= 0 || px.height <= 0 || px.bgra.empty()) {
+        return nullptr;
+    }
+
     ComPtr<ID2D1Bitmap1> bmp;
-    if (px.width > 0 && px.height > 0 && !px.bgra.empty()) {
-        D2D1_BITMAP_PROPERTIES1 props = {};
-        props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-        props.dpiX = dpi_;
-        props.dpiY = dpi_;
-        d2d_context_->CreateBitmap(
+    D2D1_BITMAP_PROPERTIES1 props = {};
+    props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    props.dpiX = dpi_;
+    props.dpiY = dpi_;
+    if (FAILED(d2d_context_->CreateBitmap(
             D2D1::SizeU(static_cast<UINT32>(px.width), static_cast<UINT32>(px.height)),
             px.bgra.data(),
             static_cast<UINT32>(px.width * 4),
             &props,
-            bmp.put()
-        );
+            bmp.put())) || !bmp) {
+        return nullptr;
     }
 
-    auto it_inserted = icon_cache_.emplace(group.icon_key, std::move(bmp));
+    auto it_inserted = cache.emplace(group.icon_key, std::move(bmp));
     return it_inserted.first->second.get();
 }
 
 void Renderer::draw_monogram_badge(float cx, float cy, float size, const std::wstring& label, float alpha) {
-    ComPtr<ID2D1SolidColorBrush> bg;
-    ComPtr<ID2D1SolidColorBrush> fg;
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.24f, 0.34f, 0.92f * alpha), bg.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.95f * alpha), fg.put());
-
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
         D2D1::RectF(cx - size * 0.5f, cy - size * 0.5f, cx + size * 0.5f, cy + size * 0.5f),
         9.0f, 9.0f
     );
-    d2d_context_->FillRoundedRectangle(rr, bg.get());
+    d2d_context_->FillRoundedRectangle(rr, solid(D2D1::ColorF(0.18f, 0.24f, 0.34f, 0.92f * alpha)));
 
     wchar_t letter[2] = {L'?', L'\0'};
     if (!label.empty()) {
         letter[0] = static_cast<wchar_t>(std::towupper(label[0]));
     }
     if (monogram_format_) {
-        d2d_context_->DrawTextW(letter, 1, monogram_format_.get(), rr.rect, fg.get());
+        d2d_context_->DrawTextW(
+            letter, 1, monogram_format_.get(), rr.rect,
+            solid(D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.95f * alpha))
+        );
     }
 }
 
@@ -639,9 +692,10 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
             (backdrop_w_ > 0 && backdrop_h_ > 0) ? &src_rect : nullptr
         );
     } else {
-        ComPtr<ID2D1SolidColorBrush> fallback_scrim;
-        d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.03f, 0.04f, 0.06f, 0.72f * alpha), fallback_scrim.put());
-        d2d_context_->FillRectangle(D2D1::RectF(0.0f, 0.0f, w_dip, h_dip), fallback_scrim.get());
+        d2d_context_->FillRectangle(
+            D2D1::RectF(0.0f, 0.0f, w_dip, h_dip),
+            solid(D2D1::ColorF(0.03f, 0.04f, 0.06f, 0.72f * alpha))
+        );
     }
 
     {
@@ -700,27 +754,16 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
     const std::vector<WheelGroup>* groups = state.groups;
     const float sector_step = kTwoPi / static_cast<float>(kSectorCount);
 
-    ComPtr<ID2D1SolidColorBrush> base_wedge_brush;
-    ComPtr<ID2D1SolidColorBrush> divider_brush;
-    ComPtr<ID2D1SolidColorBrush> outer_rim_brush;
-    ComPtr<ID2D1SolidColorBrush> active_glow_brush;
-    ComPtr<ID2D1SolidColorBrush> active_arc_brush;
-    ComPtr<ID2D1SolidColorBrush> white_text_brush;
-    ComPtr<ID2D1SolidColorBrush> muted_text_brush;
-    ComPtr<ID2D1SolidColorBrush> subtle_text_brush;
-    ComPtr<ID2D1SolidColorBrush> sub_badge_bg;
-    ComPtr<ID2D1SolidColorBrush> sub_badge_fg;
-
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.055f, 0.063f, 0.088f, 0.88f * alpha), base_wedge_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha), divider_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f * alpha), outer_rim_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.25f, 0.61f, 1.0f, 0.34f * alpha), active_glow_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.28f, 0.64f, 1.0f, 0.96f * alpha), active_arc_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.97f, 1.0f, 0.96f * alpha), white_text_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.76f, 0.81f, 0.88f, 0.68f * alpha), muted_text_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.76f, 0.81f, 0.88f, 0.44f * alpha), subtle_text_brush.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.11f, 0.16f, 0.82f * alpha), sub_badge_bg.put());
-    d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.60f, 0.83f, 1.0f, 0.96f * alpha), sub_badge_fg.put());
+    const D2D1_COLOR_F base_wedge_col = D2D1::ColorF(0.055f, 0.063f, 0.088f, 0.88f * alpha);
+    const D2D1_COLOR_F divider_col = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f * alpha);
+    const D2D1_COLOR_F outer_rim_col = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f * alpha);
+    const D2D1_COLOR_F active_glow_col = D2D1::ColorF(0.25f, 0.61f, 1.0f, 0.34f * alpha);
+    const D2D1_COLOR_F active_arc_col = D2D1::ColorF(0.28f, 0.64f, 1.0f, 0.96f * alpha);
+    const D2D1_COLOR_F white_text_col = D2D1::ColorF(0.96f, 0.97f, 1.0f, 0.96f * alpha);
+    const D2D1_COLOR_F muted_text_col = D2D1::ColorF(0.76f, 0.81f, 0.88f, 0.68f * alpha);
+    const D2D1_COLOR_F subtle_text_col = D2D1::ColorF(0.76f, 0.81f, 0.88f, 0.44f * alpha);
+    const D2D1_COLOR_F sub_badge_bg_col = D2D1::ColorF(0.08f, 0.11f, 0.16f, 0.82f * alpha);
+    const D2D1_COLOR_F sub_badge_fg_col = D2D1::ColorF(0.60f, 0.83f, 1.0f, 0.96f * alpha);
 
     // Render all 8 sector wedges.
     for (int i = 0; i < kSectorCount; ++i) {
@@ -728,7 +771,7 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
         if (!geo) {
             continue;
         }
-        d2d_context_->FillGeometry(geo, base_wedge_brush.get());
+        d2d_context_->FillGeometry(geo, solid(base_wedge_col));
 
         const float hw = std::clamp(state.hover_weights[static_cast<size_t>(i)], 0.0f, 1.0f);
         if (hw > 0.005f && i < slice.count) {
@@ -751,33 +794,28 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
                 }
             }
 
-            const float center_ang = sector_center_angle_rad(i);
-            auto sel_arc = build_arc_stroke(
-                d2d_factory_.get(), kOuterRadiusDip - 0.8f,
-                center_ang - sector_step * 0.5f, center_ang + sector_step * 0.5f
-            );
-            if (sel_arc) {
-                ComPtr<ID2D1SolidColorBrush> rim_sel;
-                d2d_context_->CreateSolidColorBrush(
-                    D2D1::ColorF(0.76f, 0.89f, 1.0f, 0.92f * hw * alpha), rim_sel.put());
-                d2d_context_->DrawGeometry(sel_arc.get(), rim_sel.get(), 2.2f);
+            ID2D1PathGeometry* sel_arc = sector_rim_arcs_[static_cast<size_t>(i)].get();
+            if (sel_arc != nullptr) {
+                d2d_context_->DrawGeometry(
+                    sel_arc, solid(D2D1::ColorF(0.76f, 0.89f, 1.0f, 0.92f * hw * alpha)), 2.2f);
             }
         }
     }
 
     // Draw crisp radial sector dividers and outer/inner ring borders.
+    ID2D1SolidColorBrush* div_brush = solid(divider_col);
     for (int i = 0; i < kSectorCount; ++i) {
         const float edge_ang = sector_center_angle_rad(i) - sector_step * 0.5f;
         d2d_context_->DrawLine(
             polar_point(0, 0, kInnerRadiusDip, edge_ang),
             polar_point(0, 0, kOuterRadiusDip, edge_ang),
-            divider_brush.get(),
+            div_brush,
             1.0f
         );
     }
     d2d_context_->DrawEllipse(
         D2D1::Ellipse(D2D1::Point2F(0, 0), kOuterRadiusDip, kOuterRadiusDip),
-        outer_rim_brush.get(),
+        solid(outer_rim_col),
         1.2f
     );
 
@@ -791,15 +829,10 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
         const float center_ang = sector_center_angle_rad(i);
 
         if (grp.contains_active_window) {
-            auto arc = build_arc_stroke(
-                d2d_factory_.get(),
-                kOuterRadiusDip + 1.5f,
-                center_ang - sector_step * 0.36f,
-                center_ang + sector_step * 0.36f
-            );
-            if (arc) {
-                d2d_context_->DrawGeometry(arc.get(), active_glow_brush.get(), 6.5f);
-                d2d_context_->DrawGeometry(arc.get(), active_arc_brush.get(), 2.6f);
+            ID2D1PathGeometry* arc = active_rim_arcs_[static_cast<size_t>(i)].get();
+            if (arc != nullptr) {
+                d2d_context_->DrawGeometry(arc, solid(active_glow_col), 6.5f);
+                d2d_context_->DrawGeometry(arc, solid(active_arc_col), 2.6f);
             }
         }
 
@@ -839,28 +872,24 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
                 D2D1::RectF(label_pt.x - 16.0f, label_pt.y - 7.5f, label_pt.x + 16.0f, label_pt.y + 7.5f),
                 6.0f, 6.0f
             );
-            d2d_context_->FillRoundedRectangle(badge_pill, sub_badge_bg.get());
+            d2d_context_->FillRoundedRectangle(badge_pill, solid(sub_badge_bg_col));
         }
         if (badge_format_) {
-            ID2D1SolidColorBrush* label_brush = (win_count > 1)
-                ? sub_badge_fg.get()
-                : ((i == state.local_selected) ? white_text_brush.get() : muted_text_brush.get());
+            const D2D1_COLOR_F label_col = (win_count > 1)
+                ? sub_badge_fg_col
+                : ((i == state.local_selected) ? white_text_col : muted_text_col);
             d2d_context_->DrawTextW(
                 count_buf, static_cast<UINT32>(wcslen(count_buf)),
-                badge_format_.get(), label_rect, label_brush
+                badge_format_.get(), label_rect, solid(label_col)
             );
         }
     }
 
     // Center hub circle & metadata.
     {
-        ComPtr<ID2D1SolidColorBrush> hub_bg;
-        ComPtr<ID2D1SolidColorBrush> hub_rim;
-        d2d_context_->CreateSolidColorBrush(D2D1::ColorF(0.042f, 0.049f, 0.068f, 0.94f * alpha), hub_bg.put());
-        d2d_context_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * alpha), hub_rim.put());
         const D2D1_ELLIPSE hub_ellipse = D2D1::Ellipse(D2D1::Point2F(0, 0), kInnerRadiusDip, kInnerRadiusDip);
-        d2d_context_->FillEllipse(hub_ellipse, hub_bg.get());
-        d2d_context_->DrawEllipse(hub_ellipse, hub_rim.get(), 1.2f);
+        d2d_context_->FillEllipse(hub_ellipse, solid(D2D1::ColorF(0.042f, 0.049f, 0.068f, 0.94f * alpha)));
+        d2d_context_->DrawEllipse(hub_ellipse, solid(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * alpha)), 1.2f);
 
         if (state.stick_active) {
             const float half_arc = 8.0f * kPi / 180.0f;
@@ -871,7 +900,7 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
                 state.stick_angle_rad + half_arc
             );
             if (stick_arc) {
-                d2d_context_->DrawGeometry(stick_arc.get(), sub_badge_fg.get(), 2.5f);
+                d2d_context_->DrawGeometry(stick_arc.get(), solid(sub_badge_fg_col), 2.5f);
             }
         }
     }
@@ -905,24 +934,19 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
         const D2D1_RECT_F title_rect = D2D1::RectF(-86.0f, -34.0f, 86.0f, -8.0f);
         d2d_context_->DrawTextW(
             center_title.c_str(), static_cast<UINT32>(center_title.size()),
-            title_format_.get(), title_rect, white_text_brush.get()
+            title_format_.get(), title_rect, solid(white_text_col)
         );
     }
     if (subtitle_format_) {
         const D2D1_RECT_F sub_rect = D2D1::RectF(-86.0f, -6.0f, 86.0f, 16.0f);
         d2d_context_->DrawTextW(
             center_sub.c_str(), static_cast<UINT32>(center_sub.size()),
-            subtitle_format_.get(), sub_rect, muted_text_brush.get()
+            subtitle_format_.get(), sub_rect, solid(muted_text_col)
         );
     }
 
     // Mode toggle pills: "<  APPS  |  PINNED  >"
     {
-        ComPtr<ID2D1SolidColorBrush> pill_bg;
-        ComPtr<ID2D1SolidColorBrush> pill_active_bg;
-        d2d_context_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.06f * alpha), pill_bg.put());
-        d2d_context_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f * alpha), pill_active_bg.put());
-
         const float pill_top = 34.0f;
         const float pill_bottom = 52.0f;
         const D2D1_RECT_F apps_local = D2D1::RectF(-46.0f, pill_top, -2.0f, pill_bottom);
@@ -930,23 +954,26 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
         const D2D1_RECT_F prev_local = D2D1::RectF(-66.0f, pill_top, -48.0f, pill_bottom);
         const D2D1_RECT_F next_local = D2D1::RectF(54.0f, pill_top, 72.0f, pill_bottom);
 
-        d2d_context_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(-48.0f, pill_top - 1.0f, 54.0f, pill_bottom + 1.0f), 9.0f, 9.0f), pill_bg.get());
+        d2d_context_->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(-48.0f, pill_top - 1.0f, 54.0f, pill_bottom + 1.0f), 9.0f, 9.0f),
+            solid(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.06f * alpha))
+        );
         d2d_context_->FillRoundedRectangle(
             D2D1::RoundedRect(state.mode == WheelMode::Apps ? apps_local : pinned_local, 8.0f, 8.0f),
-            pill_active_bg.get()
+            solid(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f * alpha))
         );
 
         if (mode_format_) {
-            d2d_context_->DrawTextW(L"\u25C2", 1, mode_format_.get(), prev_local, subtle_text_brush.get());
+            d2d_context_->DrawTextW(L"\u25C2", 1, mode_format_.get(), prev_local, solid(subtle_text_col));
             d2d_context_->DrawTextW(
                 L"APPS", 4, mode_format_.get(), apps_local,
-                state.mode == WheelMode::Apps ? white_text_brush.get() : muted_text_brush.get()
+                solid(state.mode == WheelMode::Apps ? white_text_col : muted_text_col)
             );
             d2d_context_->DrawTextW(
                 L"PINNED", 6, mode_format_.get(), pinned_local,
-                state.mode == WheelMode::Pinned ? white_text_brush.get() : muted_text_brush.get()
+                solid(state.mode == WheelMode::Pinned ? white_text_col : muted_text_col)
             );
-            d2d_context_->DrawTextW(L"\u25B8", 1, mode_format_.get(), next_local, subtle_text_brush.get());
+            d2d_context_->DrawTextW(L"\u25B8", 1, mode_format_.get(), next_local, solid(subtle_text_col));
         }
 
         // Return screen-space DIP hit rects matching the fully-opened wheel center.
@@ -984,18 +1011,24 @@ HubHitRects Renderer::render(const RenderFrameState& state) {
         const D2D1_RECT_F hint_rect = D2D1::RectF(-82.0f, 60.0f, 82.0f, 76.0f);
         d2d_context_->DrawTextW(
             hint.c_str(), static_cast<UINT32>(hint.size()),
-            hint_format_.get(), hint_rect, subtle_text_brush.get()
+            hint_format_.get(), hint_rect, solid(subtle_text_col)
         );
     }
 
     d2d_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-    d2d_context_->EndDraw();
+    const HRESULT hr = d2d_context_->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        device_lost_ = true;
+    }
     return hits;
 }
 
 void Renderer::present() {
     if (swap_chain_) {
-        swap_chain_->Present(1, 0);
+        const HRESULT hr = swap_chain_->Present(1, 0);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            device_lost_ = true;
+        }
     }
 }
 

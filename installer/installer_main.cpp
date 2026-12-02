@@ -152,6 +152,11 @@ int run_uninstall_flow() {
 
     ww::installer::stop_running_app();
     ww::installer::set_startup_entry(false, L"");
+
+    std::wstring install_dir_str = ww::installer::read_registered_install_dir();
+    if (install_dir_str.empty()) {
+        install_dir_str = ww::installer::default_install_dir();
+    }
     ww::installer::unregister_uninstaller();
 
     std::error_code ec;
@@ -164,18 +169,14 @@ int run_uninstall_flow() {
         std::filesystem::remove(std::filesystem::path(dk), ec);
     }
 
-    wchar_t self_path[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, self_path, MAX_PATH);
-    std::filesystem::path install_dir = std::filesystem::path(self_path).parent_path();
-    if (install_dir.empty() || !std::filesystem::exists(install_dir / L"alt-tab-wheel.exe", ec)) {
-        install_dir = std::filesystem::path(ww::installer::default_install_dir());
-    }
+    if (ww::installer::is_safe_uninstall_dir(install_dir_str)) {
+        const std::filesystem::path install_dir(install_dir_str);
+        std::filesystem::remove(install_dir / L"alt-tab-wheel.exe", ec);
+        std::filesystem::remove(install_dir / L"alt-tab-wheel.exe.tmp", ec);
 
-    std::filesystem::remove(install_dir / L"alt-tab-wheel.exe", ec);
-    std::filesystem::remove(install_dir / L"alt-tab-wheel.exe.tmp", ec);
-
-    if (!install_dir.empty()) {
-        std::wstring cmd = L"cmd.exe /c ping 127.0.0.1 -n 2 > nul & rmdir /s /q \"" + install_dir.wstring() + L"\"";
+        std::wstring cmd = L"cmd.exe /c ping 127.0.0.1 -n 2 > nul & del /f /q \"" +
+                           (install_dir / L"Uninstall.exe").wstring() +
+                           L"\" & rmdir \"" + install_dir.wstring() + L"\"";
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -214,9 +215,13 @@ void perform_install(HWND hwnd, SetupState* state) {
         return;
     }
 
+    std::wstring warnings;
     wchar_t self_path[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, self_path, MAX_PATH) > 0) {
-        CopyFileW(self_path, uninstaller_exe.c_str(), FALSE);
+    const DWORD self_len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+    const bool uninstaller_copied =
+        self_len > 0 && self_len < MAX_PATH && CopyFileW(self_path, uninstaller_exe.c_str(), FALSE) != FALSE;
+    if (!uninstaller_copied) {
+        warnings += L"- Could not copy Uninstall.exe to the install folder.\n";
     }
 
     const bool want_startmenu = SendMessageW(state->chk_startmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -224,22 +229,28 @@ void perform_install(HWND hwnd, SetupState* state) {
     const bool want_launch = SendMessageW(state->chk_launch, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
     if (want_startmenu) {
-        ww::installer::create_shortcut_lnk(
-            ww::installer::start_menu_shortcut_path(),
-            installed_exe,
-            L"Alt Tab Wheel (GTA-style Alt+Tab Switcher)"
-        );
+        if (!ww::installer::create_shortcut_lnk(
+                ww::installer::start_menu_shortcut_path(),
+                installed_exe,
+                L"Alt Tab Wheel (GTA-style Alt+Tab Switcher)")) {
+            warnings += L"- Could not create Start Menu shortcut.\n";
+        }
     }
     if (want_desktop) {
-        ww::installer::create_shortcut_lnk(
-            ww::installer::desktop_shortcut_path(),
-            installed_exe,
-            L"Alt Tab Wheel (GTA-style Alt+Tab Switcher)"
-        );
+        if (!ww::installer::create_shortcut_lnk(
+                ww::installer::desktop_shortcut_path(),
+                installed_exe,
+                L"Alt Tab Wheel (GTA-style Alt+Tab Switcher)")) {
+            warnings += L"- Could not create Desktop shortcut.\n";
+        }
     }
 
     const uint32_t size_kb = std::max<uint32_t>(1, payload_bytes / 1024);
-    ww::installer::register_uninstaller(install_dir, installed_exe, uninstaller_exe, size_kb);
+    if (uninstaller_copied) {
+        if (!ww::installer::register_uninstaller(install_dir, installed_exe, uninstaller_exe, size_kb)) {
+            warnings += L"- Could not register Windows Installed Apps uninstaller.\n";
+        }
+    }
 
     // Ask user explicitly before adding Alt Tab Wheel to Windows startup.
     const int startup_ans = MessageBoxW(
@@ -249,18 +260,26 @@ void perform_install(HWND hwnd, SetupState* state) {
         L"Startup App Permission \u2014 Alt Tab Wheel",
         MB_YESNO | MB_ICONQUESTION
     );
-    ww::installer::set_startup_entry(startup_ans == IDYES, installed_exe);
+    if (!ww::installer::set_startup_entry(startup_ans == IDYES, installed_exe)) {
+        warnings += L"- Could not update Windows startup setting.\n";
+    }
 
     if (want_launch) {
         ShellExecuteW(nullptr, L"open", installed_exe.c_str(), nullptr, install_dir.c_str(), SW_SHOWNORMAL);
     }
 
-    MessageBoxW(
-        hwnd,
-        L"Alt Tab Wheel installed successfully.\nPress Alt+Tab anytime to open the wheel.",
-        L"Alt Tab Wheel Setup",
-        MB_OK | MB_ICONINFORMATION
-    );
+    if (warnings.empty()) {
+        MessageBoxW(
+            hwnd,
+            L"Alt Tab Wheel installed successfully.\nPress Alt+Tab anytime to open the wheel.",
+            L"Alt Tab Wheel Setup",
+            MB_OK | MB_ICONINFORMATION
+        );
+    } else {
+        const std::wstring msg =
+            L"Alt Tab Wheel was installed, with warnings:\n\n" + warnings;
+        MessageBoxW(hwnd, msg.c_str(), L"Alt Tab Wheel Setup", MB_OK | MB_ICONWARNING);
+    }
     DestroyWindow(hwnd);
 }
 
@@ -320,13 +339,12 @@ LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             make_ctrl(L"STATIC", L"Install location:", 0, 24, 84, 200, 18, 0, state->bold_font);
 
             const std::wstring install_dir = ww::installer::default_install_dir();
-            CreateWindowExW(
+            HWND edit_hwnd = CreateWindowExW(
                 WS_EX_CLIENTEDGE, L"EDIT", install_dir.c_str(),
                 WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
                 scale_dip(24, d), scale_dip(106, d), scale_dip(408, d), scale_dip(24, d),
                 hwnd, nullptr, state->instance, nullptr
             );
-            HWND edit_hwnd = FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
             if (edit_hwnd != nullptr) {
                 SendMessageW(edit_hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state->body_font), TRUE);
             }

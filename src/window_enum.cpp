@@ -9,24 +9,13 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <cwctype>
 #include <filesystem>
 
 namespace ww {
 
 namespace {
-
-bool equals_ignore_case(const std::wstring& a, const std::wstring& b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::towlower(a[i]) != std::towlower(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
 
 std::wstring to_lower_copy(const std::wstring& s) {
     std::wstring out = s;
@@ -89,7 +78,7 @@ ResolvedProcess resolve_window_process(HWND hwnd) {
     }
 
     const std::wstring filename = std::filesystem::path(path).filename().wstring();
-    if (equals_ignore_case(filename, L"ApplicationFrameHost.exe")) {
+    if (_wcsicmp(filename.c_str(), L"ApplicationFrameHost.exe") == 0) {
         UwpChildFind find{pid, 0};
         EnumChildWindows(hwnd, find_uwp_child_proc, reinterpret_cast<LPARAM>(&find));
         if (find.real_pid != 0) {
@@ -669,6 +658,15 @@ bool launch_exe(const std::wstring& exe_path) {
         return false;
     }
     const HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<intptr_t>(res) > 32;
+}
+
+bool launch_aumid(const std::wstring& aumid) {
+    if (aumid.empty()) {
+        return false;
+    }
+    const std::wstring target = L"shell:AppsFolder\\" + aumid;
+    const HINSTANCE res = ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<intptr_t>(res) > 32;
 }
 

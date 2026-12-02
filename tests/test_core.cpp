@@ -21,8 +21,8 @@ void test_wheel_math() {
     // Deadzone keeps current selection or returns -1 when none.
     assert(ww::vector_to_sector(0.0f, 0.0f, 24.0f) == -1);
     assert(ww::vector_to_sector(10.0f, -15.0f, 24.0f) == -1);
-    assert(ww::resolve_hover_selection(5.0f, 5.0f, 24.0f, 5, 2) == 2);
-    assert(ww::resolve_hover_selection(5.0f, 5.0f, 24.0f, 0, 2) == -1);
+    assert(ww::resolve_hover_selection_hysteresis(5.0f, 5.0f, 24.0f, 5, 2) == 2);
+    assert(ww::resolve_hover_selection_hysteresis(5.0f, 5.0f, 24.0f, 0, 2) == -1);
 
     // 12 o'clock boundary wrap (-89, -90, -91 deg) all map cleanly to sector 0.
     assert(ww::vector_to_sector(0.0f, -100.0f, 24.0f) == 0);
@@ -39,8 +39,8 @@ void test_wheel_math() {
     assert(ww::vector_to_sector(-70.0f, -70.0f, 24.0f) == 7);
 
     // Empty wedge ignores hover over unoccupied sector and keeps existing selection.
-    assert(ww::resolve_hover_selection(0.0f, 100.0f, 24.0f, 3, 1) == 1);
-    assert(ww::resolve_hover_selection(100.0f, 0.0f, 24.0f, 3, 1) == 2);
+    assert(ww::resolve_hover_selection_hysteresis(0.0f, 100.0f, 24.0f, 3, 1) == 1);
+    assert(ww::resolve_hover_selection_hysteresis(100.0f, 0.0f, 24.0f, 3, 1) == 2);
 
     // Sector angles match standard screen coordinates.
     assert(std::fabs(ww::sector_center_angle_rad(0) - (-ww::kPi * 0.5f)) < 1e-4f);
@@ -163,8 +163,8 @@ void test_sound_synth() {
 
 void test_pinned_store() {
     std::vector<ww::PinnedApp> apps = {
-        {L"Terminal", L"C:\\Windows\\System32\\cmd.exe"},
-        {L"Code \"Insiders\"\\v2", L"C:\\Users\\test\\AppData\\Local\\Programs\\VS Code\\Code.exe"},
+        {L"Terminal", L"C:\\Windows\\System32\\cmd.exe", L""},
+        {L"Code \"Insiders\"\\v2", L"C:\\Users\\test\\AppData\\Local\\Programs\\VS Code\\Code.exe", L""},
     };
 
     const std::string json = ww::serialize_pinned_json(apps);
@@ -178,15 +178,35 @@ void test_pinned_store() {
     // Case-insensitive pin checks & toggling.
     std::vector<ww::PinnedApp> mut = parsed;
     assert(ww::is_pinned(mut, L"c:\\windows\\system32\\CMD.EXE"));
-    assert(!ww::toggle_pin(mut, {L"Terminal", L"c:\\windows\\system32\\CMD.EXE"}));
+    assert(!ww::toggle_pin(mut, {L"Terminal", L"c:\\windows\\system32\\CMD.EXE", L""}));
     assert(mut.size() == 1);
-    assert(ww::toggle_pin(mut, {L"Notepad", L"C:\\Windows\\System32\\notepad.exe"}));
+    assert(ww::toggle_pin(mut, {L"Notepad", L"C:\\Windows\\System32\\notepad.exe", L""}));
     assert(mut.size() == 2);
-    assert(!ww::toggle_pin(mut, {L"Empty", L""}));
+    assert(!ww::toggle_pin(mut, {L"Empty", L"", L""}));
 
     // Corrupt JSON fails safely.
     assert(ww::parse_pinned_json("{not valid").empty());
     assert(ww::parse_pinned_json("[]").empty());
+
+    // Unicode \uXXXX + UTF-16 surrogate pairs + unknown nested fields + Store AUMID roundtrip.
+    const std::string rich_json = R"([
+        {"name": "Caf\u00e9 \uD83D\uDE80", "exe_path": "", "aumid": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "extra": {"nested": [1, true, "x"]}, "count": 42}
+    ])";
+    const auto rich = ww::parse_pinned_json(rich_json);
+    assert(rich.size() == 1);
+    assert(rich[0].name == L"Caf\u00e9 \U0001F680");
+    assert(rich[0].exe_path.empty());
+    assert(rich[0].aumid == L"Microsoft.WindowsTerminal_8wekyb3d8bbwe!App");
+    assert(ww::is_pinned(rich, L"", L"microsoft.windowsterminal_8wekyb3d8bbwe!app"));
+
+    const std::string rich_roundtrip = ww::serialize_pinned_json(rich);
+    const auto rich_reloaded = ww::parse_pinned_json(rich_roundtrip);
+    assert(rich_reloaded.size() == 1 && rich_reloaded[0].aumid == rich[0].aumid);
+
+    std::vector<ww::PinnedApp> store_mut = rich_reloaded;
+    assert(!ww::toggle_pin(store_mut, {L"Terminal", L"", L"MICROSOFT.WINDOWSTERMINAL_8WEKYB3D8BBWE!APP"}));
+    assert(store_mut.empty());
+    assert(!ww::toggle_pin(store_mut, {L"Empty", L"", L""}));
 
     // Roundtrip file write & read in temp folder.
     wchar_t temp_dir[MAX_PATH] = {};
@@ -230,6 +250,14 @@ void test_installer_ops() {
     assert(n == sizeof(read_back));
     assert(read_back[0] == 'M' && read_back[1] == 'Z' && read_back[4] == 0x42);
     std::filesystem::remove(std::filesystem::path(file_path), ec);
+
+    // Uninstall safety rejects arbitrary directories and accepts default install dir.
+    assert(ww::installer::is_safe_uninstall_dir(ww::installer::default_install_dir()));
+    assert(!ww::installer::is_safe_uninstall_dir(L""));
+    assert(!ww::installer::is_safe_uninstall_dir(L"C:\\"));
+    assert(!ww::installer::is_safe_uninstall_dir(L"C:\\Users\\test\\Downloads"));
+    assert(!ww::installer::is_safe_uninstall_dir(L"C:\\Users\\test\\Desktop"));
+    assert(!ww::installer::is_safe_uninstall_dir(L"C:\\repo\\alt-tab-wheel\\build"));
 }
 
 }  // namespace

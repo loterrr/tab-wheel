@@ -5,6 +5,36 @@
 
 namespace ww {
 
+namespace {
+
+bool write_pcm_to_buffer(IDirectSoundBuffer* buf, const std::vector<int16_t>& samples) {
+    if (buf == nullptr || samples.empty()) {
+        return false;
+    }
+    const DWORD byte_len = static_cast<DWORD>(samples.size() * sizeof(int16_t));
+    void* ptr1 = nullptr;
+    void* ptr2 = nullptr;
+    DWORD len1 = 0;
+    DWORD len2 = 0;
+    if (FAILED(buf->Lock(0, byte_len, &ptr1, &len1, &ptr2, &len2, 0))) {
+        return false;
+    }
+    const DWORD copy_len = len1 < byte_len ? len1 : byte_len;
+    std::memcpy(ptr1, samples.data(), copy_len);
+    if (ptr2 != nullptr && len2 > 0 && copy_len < byte_len) {
+        const DWORD rem = byte_len - copy_len;
+        std::memcpy(
+            ptr2,
+            reinterpret_cast<const uint8_t*>(samples.data()) + copy_len,
+            rem < len2 ? rem : len2
+        );
+    }
+    buf->Unlock(ptr1, len1, ptr2, len2);
+    return true;
+}
+
+}  // namespace
+
 AudioEngine::~AudioEngine() {
     shutdown();
 }
@@ -72,19 +102,7 @@ bool AudioEngine::create_sound_bank(SoundKind kind) {
         if (FAILED(ds_->CreateSoundBuffer(&desc, bank.voices[v].put(), nullptr)) || !bank.voices[v]) {
             continue;
         }
-        void* ptr1 = nullptr;
-        void* ptr2 = nullptr;
-        DWORD len1 = 0;
-        DWORD len2 = 0;
-        if (SUCCEEDED(bank.voices[v]->Lock(0, byte_len, &ptr1, &len1, &ptr2, &len2, 0))) {
-            const DWORD copy_len = len1 < byte_len ? len1 : byte_len;
-            std::memcpy(ptr1, samples.data(), copy_len);
-            if (ptr2 != nullptr && len2 > 0 && copy_len < byte_len) {
-                const DWORD rem = byte_len - copy_len;
-                std::memcpy(ptr2, reinterpret_cast<const uint8_t*>(samples.data()) + copy_len, rem < len2 ? rem : len2);
-            }
-            bank.voices[v]->Unlock(ptr1, len1, ptr2, len2);
-        }
+        write_pcm_to_buffer(bank.voices[v].get(), samples);
     }
     return true;
 }
@@ -109,19 +127,9 @@ void AudioEngine::play(SoundKind kind) {
     voice->SetCurrentPosition(0);
     HRESULT hr = voice->Play(0, 0, 0);
     if (hr == DSERR_BUFFERLOST) {
-        if (SUCCEEDED(voice->Restore())) {
-            const std::vector<int16_t> samples = synthesize_sound(kind);
-            const DWORD byte_len = static_cast<DWORD>(samples.size() * sizeof(int16_t));
-            void* ptr1 = nullptr;
-            void* ptr2 = nullptr;
-            DWORD len1 = 0;
-            DWORD len2 = 0;
-            if (SUCCEEDED(voice->Lock(0, byte_len, &ptr1, &len1, &ptr2, &len2, 0))) {
-                std::memcpy(ptr1, samples.data(), len1 < byte_len ? len1 : byte_len);
-                voice->Unlock(ptr1, len1, ptr2, len2);
-                voice->SetCurrentPosition(0);
-                voice->Play(0, 0, 0);
-            }
+        if (SUCCEEDED(voice->Restore()) && write_pcm_to_buffer(voice.get(), synthesize_sound(kind))) {
+            voice->SetCurrentPosition(0);
+            voice->Play(0, 0, 0);
         }
     }
 }

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cwchar>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -18,16 +19,14 @@ namespace ww {
 
 namespace {
 
-bool equals_ignore_case(const std::wstring& a, const std::wstring& b) {
-    if (a.size() != b.size()) {
-        return false;
+bool matches_pinned_entry(const PinnedApp& app, const std::wstring& exe_path, const std::wstring& aumid) {
+    if (!aumid.empty() && !app.aumid.empty() && _wcsicmp(app.aumid.c_str(), aumid.c_str()) == 0) {
+        return true;
     }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::towlower(a[i]) != std::towlower(b[i])) {
-            return false;
-        }
+    if (!exe_path.empty() && !app.exe_path.empty() && _wcsicmp(app.exe_path.c_str(), exe_path.c_str()) == 0) {
+        return true;
     }
-    return true;
+    return false;
 }
 
 std::string escape_json_string(const std::string& s) {
@@ -270,7 +269,7 @@ std::vector<PinnedApp> build_default_pinned_apps() {
         }
         DWORD attrs = GetFileAttributesW(resolved.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            out.push_back({c.name, resolved});
+            out.push_back({c.name, resolved, L""});
             if (std::wstring(c.name) == L"Terminal") {
                 has_terminal = true;
             }
@@ -322,7 +321,11 @@ std::string serialize_pinned_json(const std::vector<PinnedApp>& apps) {
     std::string out = "[\n";
     for (size_t i = 0; i < apps.size(); ++i) {
         out += "  {\"name\": \"" + escape_json_string(utf16_to_utf8(apps[i].name)) +
-               "\", \"exe_path\": \"" + escape_json_string(utf16_to_utf8(apps[i].exe_path)) + "\"}";
+               "\", \"exe_path\": \"" + escape_json_string(utf16_to_utf8(apps[i].exe_path)) + "\"";
+        if (!apps[i].aumid.empty()) {
+            out += ", \"aumid\": \"" + escape_json_string(utf16_to_utf8(apps[i].aumid)) + "\"";
+        }
+        out += "}";
         if (i + 1 < apps.size()) {
             out += ",";
         }
@@ -355,6 +358,7 @@ std::vector<PinnedApp> parse_pinned_json(const std::string& json) {
 
         std::string name_utf8;
         std::string path_utf8;
+        std::string aumid_utf8;
         if (pos < json.size() && json[pos] != '}') {
             while (pos < json.size()) {
                 std::string key;
@@ -373,6 +377,10 @@ std::vector<PinnedApp> parse_pinned_json(const std::string& json) {
                     }
                 } else if (key == "exe_path") {
                     if (!parse_json_string(json, pos, path_utf8)) {
+                        return {};
+                    }
+                } else if (key == "aumid") {
+                    if (!parse_json_string(json, pos, aumid_utf8)) {
                         return {};
                     }
                 } else {
@@ -400,11 +408,12 @@ std::vector<PinnedApp> parse_pinned_json(const std::string& json) {
             return {};
         }
 
-        if (!path_utf8.empty()) {
+        if (!path_utf8.empty() || !aumid_utf8.empty()) {
             std::wstring wname = utf8_to_utf16(name_utf8);
             std::wstring wpath = utf8_to_utf16(path_utf8);
-            if (!is_pinned(apps, wpath)) {
-                apps.push_back({std::move(wname), std::move(wpath)});
+            std::wstring waumid = utf8_to_utf16(aumid_utf8);
+            if (!is_pinned(apps, wpath, waumid)) {
+                apps.push_back({std::move(wname), std::move(wpath), std::move(waumid)});
             }
         }
 
@@ -426,12 +435,12 @@ std::vector<PinnedApp> parse_pinned_json(const std::string& json) {
     return {};
 }
 
-bool is_pinned(const std::vector<PinnedApp>& apps, const std::wstring& exe_path) {
-    if (exe_path.empty()) {
+bool is_pinned(const std::vector<PinnedApp>& apps, const std::wstring& exe_path, const std::wstring& aumid) {
+    if (exe_path.empty() && aumid.empty()) {
         return false;
     }
     for (const auto& app : apps) {
-        if (equals_ignore_case(app.exe_path, exe_path)) {
+        if (matches_pinned_entry(app, exe_path, aumid)) {
             return true;
         }
     }
@@ -439,11 +448,11 @@ bool is_pinned(const std::vector<PinnedApp>& apps, const std::wstring& exe_path)
 }
 
 bool toggle_pin(std::vector<PinnedApp>& apps, const PinnedApp& candidate) {
-    if (candidate.exe_path.empty()) {
+    if (candidate.exe_path.empty() && candidate.aumid.empty()) {
         return false;
     }
     for (auto it = apps.begin(); it != apps.end(); ++it) {
-        if (equals_ignore_case(it->exe_path, candidate.exe_path)) {
+        if (matches_pinned_entry(*it, candidate.exe_path, candidate.aumid)) {
             apps.erase(it);
             return false;
         }

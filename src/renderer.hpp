@@ -54,6 +54,8 @@ public:
 
     bool init(HWND hwnd, int width_px, int height_px, float dpi);
     bool resize(int width_px, int height_px, float dpi);
+    bool recover_device();
+    bool is_device_lost() const { return device_lost_; }
     void shutdown();
 
     void capture_monitor_backdrop(RECT monitor_rect);
@@ -70,6 +72,7 @@ private:
     bool create_target_bitmap();
     bool create_geometries();
     void create_text_formats();
+    ID2D1SolidColorBrush* solid(const D2D1_COLOR_F& color);
     ID2D1Bitmap1* get_or_load_icon(const WheelGroup& group);
     void draw_monogram_badge(float cx, float cy, float size, const std::wstring& label, float alpha);
 
@@ -79,6 +82,7 @@ private:
     int backdrop_w_ = 0;
     int backdrop_h_ = 0;
     float dpi_ = 96.0f;
+    bool device_lost_ = false;
 
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<IDXGIDevice> dxgi_device_;
@@ -94,8 +98,11 @@ private:
     ComPtr<ID2D1Bitmap1> backdrop_bitmap_;
     ComPtr<ID2D1Effect> saturation_effect_;
     ComPtr<ID2D1Effect> blur_effect_;
+    ComPtr<ID2D1SolidColorBrush> solid_brush_;
 
     std::array<ComPtr<ID2D1PathGeometry>, kSectorCount> wedge_geometries_;
+    std::array<ComPtr<ID2D1PathGeometry>, kSectorCount> sector_rim_arcs_;
+    std::array<ComPtr<ID2D1PathGeometry>, kSectorCount> active_rim_arcs_;
     ComPtr<IDWriteTextFormat> title_format_;
     ComPtr<IDWriteTextFormat> subtitle_format_;
     ComPtr<IDWriteTextFormat> badge_format_;
@@ -104,6 +111,7 @@ private:
     ComPtr<IDWriteTextFormat> monogram_format_;
 
     std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap1>> icon_cache_;
+    std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap1>> transient_icons_;
     std::string last_error_;
 };
 

@@ -90,6 +90,8 @@ private:
     bool relative_flick_enabled_ = false;
     bool raw_mouse_registered_ = false;
     bool cursor_hidden_ = false;
+    bool swallowed_tab_down_ = false;
+    bool audio_reinit_needed_ = false;
     WheelMode mode_ = WheelMode::Apps;
     int global_selected_ = -1;
     int page_index_ = 0;
